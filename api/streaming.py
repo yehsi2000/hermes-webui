@@ -5677,6 +5677,11 @@ def _first_exchange_snippets(messages, *, scan_past_consecutive_users: bool = Fa
         role = m.get('role')
         if role == 'user':
             candidate = _strip_thinking_markup(_title_exchange_input_text(m.get('content')))
+            # Rows the WebUI injects with role="user" (background process
+            # completions, delegation batches, out-of-band steers) are not the
+            # request that names the session (#9388).
+            if candidate and _title_is_internal_user_text(candidate):
+                continue
             if candidate and not user_text:
                 user_text = candidate
             elif user_text and candidate and not scan_past_consecutive_users:
@@ -5734,18 +5739,62 @@ def _latest_exchange_snippets(messages):
     return user_text[:500], asst_text[:500]
 
 
-def _title_exchange_for_unresolved_title(messages):
-    """Pick the best completed exchange while an automatic title is unresolved.
+# Internal rows the WebUI injects with role='user'.  They are not requests and
+# must never be offered to title generation as "what the user asked".
+_TITLE_INTERNAL_USER_PREFIXES = (
+    '[IMPORTANT: Background process ',
+    '[Background process ',
+    '[ASYNC DELEGATION BATCH COMPLETE',
+    '[OUT-OF-BAND USER MESSAGE',
+    '[SYSTEM NOTICE',
+)
 
-    The first exchange is normally the right title source.  If its model output
-    was rejected, however, retrying that same opener on every later turn cannot
-    recover a session that starts with a warm-up message.  Use the latest
-    completed exchange once another user turn exists, while leaving successful
-    titles and configured periodic refreshes untouched.
+
+def _title_is_internal_user_text(text) -> bool:
+    """True for a WebUI-injected user row that carries no user request."""
+    stripped = str(text or '').lstrip()
+    return any(stripped.startswith(prefix) for prefix in _TITLE_INTERNAL_USER_PREFIXES)
+
+
+def _title_context_samples(messages, *, limit: int = 2, chars: int = 200) -> list[str]:
+    """Return up to *limit* recent real user requests (oldest first).
+
+    These are prompt context, not the title source: the opening exchange names
+    the session, and these rows tell the model what the work became when the
+    opener was a warm-up.  Internal rows (background completions, delegation
+    results, out-of-band steers) are skipped, and the opening request itself is
+    never repeated here.
     """
-    if _count_exchanges(messages) > 1:
-        return _latest_exchange_snippets(messages)
-    return _first_exchange_snippets(messages)
+    texts = []
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get('role') != 'user':
+            continue
+        text = _strip_thinking_markup(_title_exchange_input_text(m.get('content')))
+        text = ' '.join(str(text or '').split()).strip()
+        if not text or _title_is_internal_user_text(text):
+            continue
+        texts.append(text)
+    candidates = texts[1:]
+    if limit <= 0:
+        return []
+    return [t[:chars] for t in candidates[-limit:]]
+
+
+def _title_exchange_for_unresolved_title(messages):
+    """Pick the opening exchange for an automatic title, settled or not.
+
+    The opening exchange names the session.  Later user turns refine the work
+    ("continue", "answer in Korean", "search for similar issues") and are the
+    worst possible title source, so this path never falls back to the latest
+    exchange — that branch named sessions after whatever the last turn happened
+    to ask.  A session that continues another one (compaction rotation, fork)
+    starts with the copied opener, so the same rule holds for it.
+
+    ``scan_past_consecutive_users`` keeps a queued opening turn from yielding an
+    empty assistant snippet (#7543); that empty pair used to leave the title
+    unsettled until a later turn supplied the latest exchange instead.
+    """
+    return _first_exchange_snippets(messages, scan_past_consecutive_users=True)
 
 
 def _count_exchanges(messages):
@@ -6617,13 +6666,22 @@ def _generated_title_language_mismatch(user_text: str, title: str, pinned_langua
     return _title_language_mismatch(user_text, title)
 
 
-def _title_prompts(user_text: str, assistant_text: str, pinned_language: Optional[str] = None) -> tuple[str, list[str]]:
+def _title_prompts(user_text: str, assistant_text: str, pinned_language: Optional[str] = None, recent_user_texts: Optional[list] = None) -> tuple[str, list[str]]:
     qa = f"User question:\n{user_text[:500]}\n\nAssistant answer:\n{assistant_text[:500]}"
+    if recent_user_texts:
+        samples = "\n".join(f"- {str(t)[:200]}" for t in recent_user_texts if str(t or '').strip())
+        if samples:
+            qa += (
+                "\n\nLater requests in this same session (context only — they refine"
+                " the opening task, they are NOT the session topic):\n"
+                f"{samples}"
+            )
     language_rule = _title_prompt_language_rule(user_text, pinned_language)
     prompts = [
         (
             "Generate a short session title from this conversation start.\n"
             "Use BOTH the user's question and the assistant's visible answer.\n"
+            "Name the session's overall topic; never title it after a later refining request.\n"
             f"{language_rule}"
             "Return only the title text, 3-8 words, as a topic label.\n"
             "Do not use markdown, bullets, labels, or prefixes like Session Title:.\n"
@@ -6636,6 +6694,7 @@ def _title_prompts(user_text: str, assistant_text: str, pinned_language: Optiona
         (
             "Rewrite this conversation start as a concise noun-phrase title.\n"
             "Use the actual topic, not the task outcome.\n"
+            "When later requests are listed, treat them as supporting context: title the work, not the last instruction.\n"
             f"{language_rule}"
             "Return title text only.\n"
             "Do not use markdown, bullets, labels, or prefixes like Session Title:.\n"
@@ -6993,11 +7052,12 @@ def generate_title_raw_via_aux(
     base_url: str = '',
     *,
     pinned_language: Optional[str] = None,
+    recent_user_texts: Optional[list] = None,
 ) -> tuple[Optional[str], str]:
     """Return (raw_text, status) via auxiliary LLM route."""
     if not user_text or not assistant_text:
         return None, 'missing_exchange'
-    qa, prompts = _title_prompts(user_text, assistant_text, pinned_language)
+    qa, prompts = _title_prompts(user_text, assistant_text, pinned_language, recent_user_texts)
     configured = _get_aux_title_config()
     caller_supplied_route = bool(provider or model or base_url)
     provider = provider or configured.get('provider', '') or ''
@@ -7080,14 +7140,14 @@ def generate_title_raw_via_aux(
         return None, 'llm_error_aux'
 
 
-def generate_title_raw_via_agent(agent, user_text: str, assistant_text: str, *, pinned_language: Optional[str] = None) -> tuple[Optional[str], str]:
+def generate_title_raw_via_agent(agent, user_text: str, assistant_text: str, *, pinned_language: Optional[str] = None, recent_user_texts: Optional[list] = None) -> tuple[Optional[str], str]:
     """Return (raw_text, status) via active-agent route."""
     if not user_text or not assistant_text:
         return None, 'missing_exchange'
     if agent is None:
         return None, 'missing_agent'
 
-    qa, prompts = _title_prompts(user_text, assistant_text, pinned_language)
+    qa, prompts = _title_prompts(user_text, assistant_text, pinned_language, recent_user_texts)
     base_max_tokens = _title_completion_budget(
         getattr(agent, 'provider', ''),
         getattr(agent, 'model', ''),
@@ -7207,13 +7267,13 @@ def generate_title_raw_via_agent(agent, user_text: str, assistant_text: str, *, 
         agent.reasoning_config = prev_reasoning
 
 
-def _generate_llm_session_title_for_agent(agent, user_text: str, assistant_text: str) -> tuple[Optional[str], str, str]:
+def _generate_llm_session_title_for_agent(agent, user_text: str, assistant_text: str, recent_user_texts: Optional[list] = None) -> tuple[Optional[str], str, str]:
     """Generate a title via active-agent route, then sanitize/validate result."""
     # One snapshot drives both the prompt and validation: when a resolvable
     # language is pinned, the prompt asks for it and validation checks the
     # title against the pinned script instead of the conversation start.
     pinned_language = _configured_title_language()
-    raw, status = generate_title_raw_via_agent(agent, user_text, assistant_text, pinned_language=pinned_language)
+    raw, status = generate_title_raw_via_agent(agent, user_text, assistant_text, pinned_language=pinned_language, recent_user_texts=recent_user_texts)
     if not raw:
         return None, status, ''
     title = _sanitize_generated_title(raw)
@@ -7224,7 +7284,7 @@ def _generate_llm_session_title_for_agent(agent, user_text: str, assistant_text:
     return None, 'llm_invalid', str(raw)[:120]
 
 
-def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, agent=None, *, use_agent_model: bool = False, conversation_id: str = '') -> tuple[Optional[str], str, str]:
+def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, agent=None, *, use_agent_model: bool = False, conversation_id: str = '', recent_user_texts: Optional[list] = None) -> tuple[Optional[str], str, str]:
     """Generate a title via dedicated auxiliary LLM route, then sanitize/validate result.
 
     When use_agent_model is False (default), the auxiliary client resolves
@@ -7268,6 +7328,7 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
             model=model,
             base_url=base_url,
             pinned_language=pinned_language,
+            recent_user_texts=recent_user_texts,
         )
     finally:
         if ctx_token is not None:
@@ -7434,7 +7495,7 @@ def _human_title_failure_reason(status) -> str:
 _TITLE_RECOVERY_MAX_EXCHANGES = 3
 
 
-def _run_background_title_update(session_id: str, user_text: str, assistant_text: str, placeholder_title: str, put_event, agent=None, stream_owner_id: str = None):
+def _run_background_title_update(session_id: str, user_text: str, assistant_text: str, placeholder_title: str, put_event, agent=None, stream_owner_id: str = None, recent_user_texts: Optional[list] = None):
     """Generate and publish a better title after `done`, then end the stream.
 
     ``session_id`` is the title target (the canonical/continuation session the
@@ -7490,16 +7551,16 @@ def _run_background_title_update(session_id: str, user_text: str, assistant_text
             aux_title_configured = _aux_title_configured()
             rejected_model_output = False
             if agent and not aux_title_configured:
-                next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text)
+                next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text, recent_user_texts=recent_user_texts)
                 rejected_model_output = llm_status in ('llm_invalid', 'llm_language_mismatch')
                 if not next_title and llm_status in ('llm_error', 'llm_invalid'):
-                    next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, use_agent_model=True, conversation_id=session_id)
+                    next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, use_agent_model=True, conversation_id=session_id, recent_user_texts=recent_user_texts)
                     rejected_model_output = rejected_model_output or llm_status in ('llm_invalid_aux', 'llm_language_mismatch_aux')
             else:
-                next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, conversation_id=session_id)
+                next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, conversation_id=session_id, recent_user_texts=recent_user_texts)
                 rejected_model_output = llm_status in ('llm_invalid_aux', 'llm_language_mismatch_aux')
                 if not next_title and agent and llm_status in ('llm_error_aux', 'llm_invalid_aux'):
-                    next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text)
+                    next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text, recent_user_texts=recent_user_texts)
                     rejected_model_output = rejected_model_output or llm_status in ('llm_invalid', 'llm_language_mismatch')
             source = llm_status
             # An invalid response is different from an unavailable title model:
@@ -7694,6 +7755,7 @@ def generate_session_title_for_session(session, *, prefer_latest: bool = False, 
     replacing the current title is allowed, then persist the returned title.
     """
     messages = getattr(session, 'messages', None) or []
+    recent_user_texts = _title_context_samples(messages)
     if prefer_latest:
         user_text, assistant_text = _latest_exchange_snippets(messages)
     else:
@@ -7701,7 +7763,7 @@ def generate_session_title_for_session(session, *, prefer_latest: bool = False, 
         # rows to the first complete user+assistant pair, so a transcript that
         # opens with queued user turns still reaches the aux LLM instead of
         # silently persisting the local fallback. The automatic in-stream path
-        # keeps the default (no scan-past) so its stream teardown is unchanged.
+        # uses the same opening-exchange rule (_title_exchange_for_unresolved_title).
         user_text, assistant_text = _first_exchange_snippets(messages, scan_past_consecutive_users=True)
     if not user_text:
         return None, 'empty_user_message', ''
@@ -7710,7 +7772,7 @@ def generate_session_title_for_session(session, *, prefer_latest: bool = False, 
     with profiles_api.profile_env_for_background_worker(session, "manual title regeneration", logger_override=logger):
         if not _aux_title_generation_enabled():
             return None, 'title_generation_disabled', ''
-        next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=getattr(session, 'session_id', '') or '')
+        next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=getattr(session, 'session_id', '') or '', recent_user_texts=recent_user_texts)
     if next_title:
         return next_title, llm_status, raw_preview
     fallback_title = _fallback_title_from_exchange(user_text, assistant_text)
@@ -18018,10 +18080,16 @@ def _run_agent_streaming(
                 if s.title == 'Untitled' or s.title == 'New Chat' or not s.title:
                     s.title = title_from(s.messages, s.title)
                 _bg_title_inputs = None
+                _bg_title_samples = None
                 if _background_title_generation_eligible(s):
                     _u0, _a0 = _title_exchange_for_unresolved_title(s.messages)
                     if _u0 and _a0:
                         _bg_title_inputs = (_u0, _a0)
+                        # Recent real user requests ride along as prompt
+                        # context only: the opening exchange still names the
+                        # session, but a warm-up opener gets anchored by what
+                        # the work actually became.
+                        _bg_title_samples = _title_context_samples(s.messages)
                 # Read token/cost usage from the agent object (if available).
                 # Per-turn overwrite (#1857): replace cumulative session totals with the
                 # agent's most recent values, which already represent the current turn's
@@ -18859,7 +18927,7 @@ def _run_agent_streaming(
                 threading.Thread(
                     target=_run_background_title_update,
                     args=(s.session_id, *_bg_title_inputs, str(s.title or '').strip(), put, agent),
-                    kwargs={'stream_owner_id': session_id},
+                    kwargs={'stream_owner_id': session_id, 'recent_user_texts': _bg_title_samples},
                     daemon=True,
                 ).start()
             else:
